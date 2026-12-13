@@ -1,6 +1,7 @@
 import { sendTextMessage, sendMediaMessage, sendTemplateMessage } from '@/lib/whatsapp/meta-api'
 import { createClient } from '@supabase/supabase-js'
 import { loadAiConfig } from '@/lib/ai/config'
+import { findExistingContact } from '@/lib/contacts/dedupe'
 
 export const DEPARTMENTS: Record<
   string,
@@ -76,6 +77,49 @@ export async function getAccountDepartments(accountId?: string) {
     map[row.id] = row
   }
   return map
+}
+
+/**
+ * Checks whether the officer has an open 24-hour Meta Customer Service Window
+ * (an inbound message from the officer within the last 23.5 hours).
+ * Inside this window, free-form Service messages use Meta's free monthly tier
+ * instead of triggering a paid Utility template.
+ */
+async function hasOpen24hWindow(
+  accountId: string,
+  officerPhone: string
+): Promise<boolean> {
+  try {
+    const db = getDb()
+    const contact = await findExistingContact(db, accountId, officerPhone)
+    if (!contact) return false
+
+    const { data: conv } = await db
+      .from('conversations')
+      .select('id')
+      .eq('account_id', accountId)
+      .eq('contact_id', contact.id)
+      .order('created_at', { ascending: true })
+      .limit(1)
+      .maybeSingle()
+
+    if (!conv?.id) return false
+
+    const cutoff = new Date(Date.now() - 23.5 * 60 * 60 * 1000).toISOString()
+    const { data: recentCustomerMsg } = await db
+      .from('messages')
+      .select('id')
+      .eq('conversation_id', conv.id)
+      .eq('sender_type', 'customer')
+      .gte('created_at', cutoff)
+      .limit(1)
+      .maybeSingle()
+
+    return Boolean(recentCustomerMsg?.id)
+  } catch (err) {
+    console.error('[complaints] Failed to check 24h window:', err)
+    return false
+  }
 }
 
 interface MetaCredentials {
@@ -256,48 +300,64 @@ export async function processAndForwardComplaint(args: {
     .delete()
     .eq('contact_id', args.contactId)
 
-  // 3. Forward Alert to Department Officer
+  // 3. Forward Alert to Department Officer (Cost-optimized routing)
+  // First check whether the officer has an active 24h Customer Service Window.
+  // - Window OPEN: Send free-form Service message first (uses free monthly quota, ₹0).
+  //   Only fall back to the paid Utility template if the free-form send errors.
+  // - Window CLOSED: Send Utility template directly (required outside 24h window).
   let forwardedSuccessfully = false
+  let deliveryMode: 'service_free' | 'utility_template' | 'failed' = 'failed'
+  const windowOpen = await hasOpen24hWindow(args.accountId, dept.phone)
 
-  // 3a. Try pre-approved WhatsApp Utility Template (works 24x7 without prior chat window)
-  try {
-    await sendTemplateMessage({
-      phoneNumberId: args.creds.phoneNumberId,
-      accessToken: args.creds.accessToken,
-      to: dept.phone,
-      templateName: 'panchayat_complaint_alert',
-      language: 'hi',
-      params: [
-        `#${complaintNumber}`,
-        dept.name,
-        `+${args.citizenPhone}`,
-        (args.description || 'फोटो संलग्न की गई है').slice(0, 100),
-      ],
-    })
-    forwardedSuccessfully = true
-    console.log(`[complaints] Forwarded template alert #${complaintNumber} to officer ${dept.phone}`)
-  } catch (templateErr) {
-    console.log(`[complaints] Template alert not available or pending approval:`, (templateErr as Error)?.message)
+  const sendUtilityFallback = async (): Promise<boolean> => {
+    try {
+      await sendTemplateMessage({
+        phoneNumberId: args.creds.phoneNumberId,
+        accessToken: args.creds.accessToken,
+        to: dept.phone,
+        templateName: 'panchayat_complaint_alert',
+        language: 'hi',
+        params: [
+          `#${complaintNumber}`,
+          dept.name,
+          `+${args.citizenPhone}`,
+          (args.description || 'फोटो संलग्न की गई है').slice(0, 100),
+        ],
+      })
+      console.log(`[complaints] Forwarded utility template #${complaintNumber} to officer ${dept.phone}`)
+      return true
+    } catch (templateErr) {
+      console.log(`[complaints] Template alert not available or pending approval:`, (templateErr as Error)?.message)
+      return false
+    }
   }
 
-  // 3b. Also send direct text alert (rich layout, works inside 24-hr window)
   const officerAlertText = `🚨 नई जन शिकायत अलर्ट (ग्राम पंचायत ललितपुर)\n─────────────────────────\n📋 शिकायत क्रमांक: #${complaintNumber}\n🏢 विभाग: ${dept.icon} ${dept.name}\n👤 नागरिक फोन: +${args.citizenPhone} (${args.citizenName || 'नागरिक'})\n📝 विवरण: "${args.description || 'फोटो संलग्न की गई है'}"\n📅 समय: ${timeFormatted}\n─────────────────────────\nकृपया प्राथमिकता के आधार पर संज्ञान लें।`
 
-  try {
-    await sendTextMessage({
-      phoneNumberId: args.creds.phoneNumberId,
-      accessToken: args.creds.accessToken,
-      to: dept.phone,
-      text: officerAlertText,
-    })
-    forwardedSuccessfully = true
-    console.log(`[complaints] Forwarded text alert #${complaintNumber} to officer ${dept.phone}`)
-  } catch (err) {
-    console.error(`[complaints] Free-text alert to officer ${dept.phone} failed (outside 24h window):`, (err as Error)?.message)
+  if (windowOpen) {
+    try {
+      await sendTextMessage({
+        phoneNumberId: args.creds.phoneNumberId,
+        accessToken: args.creds.accessToken,
+        to: dept.phone,
+        text: officerAlertText,
+      })
+      forwardedSuccessfully = true
+      deliveryMode = 'service_free'
+      console.log(`[complaints] Forwarded free service text alert #${complaintNumber} to officer ${dept.phone} (24h window open)`)
+    } catch (err) {
+      console.error(`[complaints] Free-text alert to officer ${dept.phone} failed, trying utility template fallback:`, (err as Error)?.message)
+      forwardedSuccessfully = await sendUtilityFallback()
+      if (forwardedSuccessfully) deliveryMode = 'utility_template'
+    }
+  } else {
+    console.log(`[complaints] Officer ${dept.phone} 24h window closed — using utility template for #${complaintNumber}`)
+    forwardedSuccessfully = await sendUtilityFallback()
+    if (forwardedSuccessfully) deliveryMode = 'utility_template'
   }
 
-  // 4. If media exists (image or audio), forward media to officer
-  if (args.mediaUrl && args.mediaUrl.startsWith('http')) {
+  // 4. If media exists (image or audio), forward media inside the open 24h service window
+  if (windowOpen && args.mediaUrl && args.mediaUrl.startsWith('http')) {
     try {
       const isAudio = args.mediaType?.includes('audio')
       await sendMediaMessage({
@@ -309,6 +369,7 @@ export async function processAndForwardComplaint(args: {
         caption: isAudio ? undefined : `📸 शिकायत #${complaintNumber} की फोटो (नागरिक: +${args.citizenPhone})`,
       })
       forwardedSuccessfully = true
+      if (deliveryMode === 'failed') deliveryMode = 'service_free'
       console.log(`[complaints] Forwarded media (${isAudio ? 'audio' : 'image'}) #${complaintNumber} to officer ${dept.phone}`)
     } catch (err) {
       console.error(`[complaints] Failed to forward media to officer:`, (err as Error)?.message)
@@ -354,7 +415,12 @@ export async function processAndForwardComplaint(args: {
         conversation_id: args.conversationId,
         sender_type: 'bot',
         content_type: 'text',
-        content_text: `📢 [सिस्टम ऑडिट अलर्ट]: शिकायत #${complaintNumber} दर्ज कर संबंधित ${dept.name} अधिकारी (+${dept.phone}) के WhatsApp पर सफलतापूर्वक फॉरवर्ड कर दी गई है।`,
+        content_text:
+          deliveryMode === 'service_free'
+            ? `📢 [सिस्टम ऑडिट अलर्ट]: शिकायत #${complaintNumber} दर्ज कर संबंधित ${dept.name} अधिकारी (+${dept.phone}) को फ्री 24h सर्विस विंडो से फॉरवर्ड कर दी गई है।`
+            : deliveryMode === 'utility_template'
+              ? `📢 [सिस्टम ऑडिट अलर्ट]: शिकायत #${complaintNumber} दर्ज कर संबंधित ${dept.name} अधिकारी (+${dept.phone}) को यूटिलिटी टेम्पलेट से फॉरवर्ड कर दी गई है (24h विंडो बंद थी)।`
+              : `⚠️ [सिस्टम ऑडिट अलर्ट]: शिकायत #${complaintNumber} दर्ज हुई, लेकिन अधिकारी (+${dept.phone}) की 24h विंडो बंद होने और टेम्पलेट अप्रूव/उपलब्ध न होने के कारण WhatsApp फॉरवर्ड नहीं हो सका।`,
         status: 'delivered',
         created_at: new Date(Date.now() + 1000).toISOString(),
       },
